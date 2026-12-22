@@ -1,10 +1,7 @@
 use crate::Frame;
 use anyhow::{anyhow, bail, Result};
 use std::{io::Cursor, sync::Arc};
-use symphonia::core::{
-    audio::{AudioBufferRef, Signal},
-    io::MediaSourceStream,
-};
+use symphonia::core::{audio::GenericAudioBufferRef, io::MediaSourceStream};
 
 struct ClipInner {
     frames: Vec<Frame>,
@@ -26,95 +23,61 @@ impl AudioClip {
     }
 
     pub fn decode(data: Vec<u8>) -> Result<(Vec<Frame>, u32)> {
-        fn load_frames_from_buffer(
-            frames: &mut Vec<Frame>,
-            buffer: &symphonia::core::audio::AudioBuffer<f32>,
-        ) {
-            match buffer.spec().channels.count() {
-                1 => {
-                    let chan = buffer.chan(0);
-                    frames.reserve(chan.len());
-                    frames.extend(chan.iter().map(|&it| Frame(it, it)));
-                }
-                _ => {
-                    let iter = buffer.chan(0).iter().zip(buffer.chan(1));
-                    frames.reserve(iter.len());
-                    frames.extend(iter.map(|(left, right)| Frame(*left, *right)))
-                }
+        fn load_frames_from_buffer(frames: &mut Vec<Frame>, buffer: GenericAudioBufferRef) {
+            frames.reserve(buffer.frames());
+            let mut vec: Vec<Vec<f32>> = Vec::new();
+            buffer.copy_to_vecs_planar(&mut vec);
+            match vec.len() {
+                1 => frames.extend(vec[0].iter().map(|&it| Frame(it, it))),
+                _ => frames.extend(
+                    vec[0]
+                        .iter()
+                        .zip(vec[1].iter())
+                        .map(|(&left, &right)| Frame(left, right)),
+                ),
             }
         }
 
-        fn load_frames_from_buffer_ref(
-            frames: &mut Vec<Frame>,
-            buffer: &AudioBufferRef,
-        ) -> Result<()> {
-            macro_rules! conv {
-                ($buffer:ident) => {{
-                    let mut dest = symphonia::core::audio::AudioBuffer::new(
-                        buffer.capacity() as u64,
-                        buffer.spec().clone(),
-                    );
-                    $buffer.convert(&mut dest);
-                    load_frames_from_buffer(frames, &dest);
-                }};
-            }
-            use AudioBufferRef::*;
-            match buffer {
-                F32(buffer) => load_frames_from_buffer(frames, buffer),
-                U8(buffer) => conv!(buffer),
-                U16(buffer) => conv!(buffer),
-                U24(buffer) => conv!(buffer),
-                U32(buffer) => conv!(buffer),
-                S8(buffer) => conv!(buffer),
-                S16(buffer) => conv!(buffer),
-                S24(buffer) => conv!(buffer),
-                S32(buffer) => conv!(buffer),
-                F64(buffer) => conv!(buffer),
-            }
-            Ok(())
-        }
         let codecs = symphonia::default::get_codecs();
         let probe = symphonia::default::get_probe();
         let mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
-        let mut format_reader = probe
-            .format(
-                &Default::default(),
-                mss,
-                &Default::default(),
-                &Default::default(),
-            )?
-            .format;
-        let codec_params = &format_reader
-            .default_track()
-            .ok_or_else(|| anyhow!("default track not found"))?
-            .codec_params;
+        let mut format_reader = probe.probe(
+            &Default::default(),
+            mss,
+            Default::default(),
+            Default::default(),
+        )?;
+        let codec_params = format_reader
+            .default_track(symphonia::core::formats::TrackType::Audio)
+            .ok_or(anyhow!("default track not found"))?
+            .codec_params
+            .as_ref()
+            .ok_or(anyhow!("default track has no codec params"))?
+            .audio()
+            .unwrap();
         let sample_rate = codec_params
             .sample_rate
-            .ok_or_else(|| anyhow!("unknown sample rate"))?;
-        let mut decoder = codecs.make(codec_params, &Default::default())?;
+            .ok_or(anyhow!("unknown sample rate"))?;
+        let mut decoder = codecs.make_audio_decoder(codec_params, &Default::default())?;
         let mut frames = Vec::new();
         loop {
             match format_reader.next_packet() {
-                Ok(packet) => {
+                Ok(Some(packet)) => {
                     let buffer = match decoder.decode(&packet) {
                         Ok(buffer) => buffer,
                         Err(symphonia::core::errors::Error::DecodeError(s))
                             if s.contains("invalid main_data offset") =>
                         {
+                            // https://github.com/pdeljanov/Symphonia/issues/146
                             continue;
                         }
                         Err(err) => return Err(err.into()),
                     };
-                    load_frames_from_buffer_ref(&mut frames, &buffer)?;
+                    load_frames_from_buffer(&mut frames, buffer);
                 }
-                Err(error) => match error {
-                    symphonia::core::errors::Error::IoError(error)
-                        if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        break;
-                    }
-                    _ => bail!(error),
-                },
+                Ok(None) => break,
+                // Err(symphonia::core::errors::Error::ResetRequired) => unimplemented!(),
+                Err(error) => bail!(error),
             }
         }
         Ok((frames, sample_rate))
