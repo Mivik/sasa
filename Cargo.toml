@@ -10,12 +10,11 @@ oboe = ["dep:oboe"]
 ohos = ["dep:ohos-audio-sys", "dep:ohos-hilog-binding"]
 
 [dependencies]
-anyhow = "1.0.100"
-cpal = { version = "0.17.1", optional = true }
-parking_lot = "0.12.5"
-ringbuf = "0.4.8"
-symphonia = { version = "0.5.5", features = ["mp3", "aac"] }
-thiserror = "2.0.18"
+anyhow = "1.0"
+cpal = { version = "0.18", optional = true }
+parking_lot = "0.12"
+ringbuf = "0.6"
+symphonia = { version = "0.6", features = ["aac", "mp3"] }
 
 oboe = { version = "0.6.1", optional = true, features = ["shared-stdcxx"] }
 ohos-audio-sys = { version = "0.0.1", optional = true, features = ["api-20"] }
