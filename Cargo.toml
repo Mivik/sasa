@@ -12,10 +12,9 @@ ohos = ["dep:ohos-audio-sys"]
 [dependencies]
 anyhow = "1.0"
 cpal = { version = "0.18", optional = true }
-parking_lot = "0.13"
+parking_lot = "0.12"
 ringbuf = "0.6"
 symphonia = { version = "0.6", features = ["aac", "mp3"] }
-thiserror = "2"
 
 oboe = { version = "0.6.1", optional = true, features = ["shared-stdcxx"] }
 ohos-audio-sys = { version = "0.0.1", optional = true, features = ["api-20"] }
