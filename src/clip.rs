@@ -2,7 +2,7 @@ use crate::Frame;
 use anyhow::{anyhow, bail, Result};
 use std::{io::Cursor, sync::Arc};
 use symphonia::core::{
-    audio::{AudioBufferRef, Signal},
+    audio::{Audio, GenericAudioBufferRef},
     io::MediaSourceStream,
 };
 
@@ -26,95 +26,98 @@ impl AudioClip {
     }
 
     pub fn decode(data: Vec<u8>) -> Result<(Vec<Frame>, u32)> {
-        fn load_frames_from_buffer(
-            frames: &mut Vec<Frame>,
-            buffer: &symphonia::core::audio::AudioBuffer<f32>,
-        ) {
-            match buffer.spec().channels.count() {
-                1 => {
-                    let chan = buffer.chan(0);
-                    frames.reserve(chan.len());
-                    frames.extend(chan.iter().map(|&it| Frame(it, it)));
-                }
-                _ => {
-                    let iter = buffer.chan(0).iter().zip(buffer.chan(1));
-                    frames.reserve(iter.len());
-                    frames.extend(iter.map(|(left, right)| Frame(*left, *right)))
-                }
+        fn push_planar(frames: &mut Vec<Frame>, left: &[f32], right: Option<&[f32]>) {
+            frames.reserve(left.len());
+            match right {
+                Some(right) => frames.extend(
+                    left.iter()
+                        .zip(right.iter())
+                        .map(|(&left, &right)| Frame(left, right)),
+                ),
+                None => frames.extend(left.iter().map(|&it| Frame(it, it))),
             }
         }
 
-        fn load_frames_from_buffer_ref(
+        fn load_frames_from_buffer(
             frames: &mut Vec<Frame>,
-            buffer: &AudioBufferRef,
-        ) -> Result<()> {
-            macro_rules! conv {
-                ($buffer:ident) => {{
-                    let mut dest = symphonia::core::audio::AudioBuffer::new(
-                        buffer.capacity() as u64,
-                        buffer.spec().clone(),
-                    );
-                    $buffer.convert(&mut dest);
-                    load_frames_from_buffer(frames, &dest);
-                }};
+            buffer: GenericAudioBufferRef,
+            planar: &mut Vec<Vec<f32>>,
+        ) {
+            if let GenericAudioBufferRef::F32(buf) = buffer {
+                match buf.num_planes() {
+                    0 => {}
+                    1 => {
+                        if let Some(ch) = buf.plane(0) {
+                            push_planar(frames, ch, None);
+                        }
+                    }
+                    _ => {
+                        if let Some((left, right)) = buf.plane_pair(0, 1) {
+                            push_planar(frames, left, Some(right));
+                        }
+                    }
+                }
+                return;
             }
-            use AudioBufferRef::*;
-            match buffer {
-                F32(buffer) => load_frames_from_buffer(frames, buffer),
-                U8(buffer) => conv!(buffer),
-                U16(buffer) => conv!(buffer),
-                U24(buffer) => conv!(buffer),
-                U32(buffer) => conv!(buffer),
-                S8(buffer) => conv!(buffer),
-                S16(buffer) => conv!(buffer),
-                S24(buffer) => conv!(buffer),
-                S32(buffer) => conv!(buffer),
-                F64(buffer) => conv!(buffer),
+
+            buffer.copy_to_vecs_planar(planar);
+            match planar.as_slice() {
+                [] => {}
+                [ch] => push_planar(frames, ch, None),
+                [left, right, ..] => push_planar(frames, left, Some(right)),
             }
-            Ok(())
         }
+
         let codecs = symphonia::default::get_codecs();
         let probe = symphonia::default::get_probe();
         let mss = MediaSourceStream::new(Box::new(Cursor::new(data)), Default::default());
-        let mut format_reader = probe
-            .format(
-                &Default::default(),
-                mss,
-                &Default::default(),
-                &Default::default(),
-            )?
-            .format;
-        let codec_params = &format_reader
-            .default_track()
-            .ok_or_else(|| anyhow!("default track not found"))?
-            .codec_params;
+        let mut format_reader = probe.probe(
+            &Default::default(),
+            mss,
+            Default::default(),
+            Default::default(),
+        )?;
+        let track = format_reader
+            .default_track(symphonia::core::formats::TrackType::Audio)
+            .ok_or_else(|| anyhow!("default track not found"))?;
+        let track_id = track.id;
+        let codec_params = track
+            .codec_params
+            .as_ref()
+            .ok_or_else(|| anyhow!("default track has no codec params"))?
+            .audio()
+            .ok_or_else(|| anyhow!("default track is not audio"))?;
         let sample_rate = codec_params
             .sample_rate
             .ok_or_else(|| anyhow!("unknown sample rate"))?;
-        let mut decoder = codecs.make(codec_params, &Default::default())?;
+        let mut decoder = codecs.make_audio_decoder(codec_params, &Default::default())?;
         let mut frames = Vec::new();
+        let mut planar = Vec::new();
         loop {
             match format_reader.next_packet() {
-                Ok(packet) => {
+                Ok(Some(packet)) => {
+                    if packet.track_id != track_id {
+                        continue;
+                    }
                     let buffer = match decoder.decode(&packet) {
                         Ok(buffer) => buffer,
                         Err(symphonia::core::errors::Error::DecodeError(s))
                             if s.contains("invalid main_data offset") =>
                         {
+                            // https://github.com/pdeljanov/Symphonia/issues/146
                             continue;
                         }
                         Err(err) => return Err(err.into()),
                     };
-                    load_frames_from_buffer_ref(&mut frames, &buffer)?;
+                    load_frames_from_buffer(&mut frames, buffer, &mut planar);
                 }
-                Err(error) => match error {
-                    symphonia::core::errors::Error::IoError(error)
-                        if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        break;
-                    }
-                    _ => bail!(error),
-                },
+                Ok(None) => break,
+                Err(symphonia::core::errors::Error::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
+                Err(error) => bail!(error),
             }
         }
         Ok((frames, sample_rate))

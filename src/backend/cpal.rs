@@ -2,8 +2,7 @@ use crate::{mixer::Mixer, Backend};
 use anyhow::{anyhow, Context, Result};
 use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
-    BufferSize, FromSample, OutputCallbackInfo, Sample, SampleFormat, Stream, StreamError, I24,
-    U24,
+    BufferSize, FromSample, OutputCallbackInfo, Sample, SampleFormat, Stream, I24, U24,
 };
 use parking_lot::Mutex;
 use std::sync::{
@@ -84,7 +83,7 @@ fn write_output<T: Sample + FromSample<f32>>(
     }
 
     let ts = info.timestamp();
-    if let Some(delay) = ts.playback.duration_since(&ts.callback) {
+    if let Some(delay) = ts.playback.checked_duration_since(ts.callback) {
         state.recorder.push(delay.as_secs_f32());
     }
 }
@@ -103,15 +102,18 @@ fn write_output_f32(
     fill_samples(&mut state.mixer, data, channels, stereo_scratch);
 
     let ts = info.timestamp();
-    if let Some(delay) = ts.playback.duration_since(&ts.callback) {
+    if let Some(delay) = ts.playback.checked_duration_since(ts.callback) {
         state.recorder.push(delay.as_secs_f32());
     }
 }
 
-fn make_error_callback(broken: Arc<AtomicBool>) -> impl FnMut(StreamError) + Send + 'static {
+fn make_error_callback(broken: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
     move |err| {
         eprintln!("audio error: {err:?}");
-        if matches!(err, StreamError::DeviceNotAvailable) {
+        if matches!(
+            err.kind(),
+            cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+        ) {
             broken.store(true, Ordering::Relaxed);
         }
     }
@@ -161,7 +163,7 @@ impl Backend for CpalBackend {
                 let mut stereo_scratch = Vec::new();
                 let mut out_scratch = Vec::new();
                 device.build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [$sample_ty], info: &OutputCallbackInfo| {
                         write_output(
                             &mut state.lock(),
@@ -193,7 +195,7 @@ impl Backend for CpalBackend {
                 let state = Arc::clone(&state);
                 let mut stereo_scratch = Vec::new();
                 device.build_output_stream(
-                    &config,
+                    config,
                     move |data: &mut [f32], info: &OutputCallbackInfo| {
                         write_output_f32(
                             &mut state.lock(),
@@ -208,7 +210,7 @@ impl Backend for CpalBackend {
                 )
             }
             SampleFormat::F64 => build_stream!(f64),
-            _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+            _ => Err(cpal::Error::new(cpal::ErrorKind::UnsupportedConfig)),
         }
         .context("failed to build stream")?;
 
