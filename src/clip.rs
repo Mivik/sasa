@@ -1,7 +1,10 @@
 use crate::Frame;
 use anyhow::{anyhow, bail, Result};
 use std::{io::Cursor, sync::Arc};
-use symphonia::core::{audio::GenericAudioBufferRef, io::MediaSourceStream};
+use symphonia::core::{
+    audio::{Audio, GenericAudioBufferRef},
+    io::MediaSourceStream,
+};
 
 struct ClipInner {
     frames: Vec<Frame>,
@@ -23,18 +26,45 @@ impl AudioClip {
     }
 
     pub fn decode(data: Vec<u8>) -> Result<(Vec<Frame>, u32)> {
-        fn load_frames_from_buffer(frames: &mut Vec<Frame>, buffer: GenericAudioBufferRef) {
-            frames.reserve(buffer.frames());
-            let mut vec: Vec<Vec<f32>> = Vec::new();
-            buffer.copy_to_vecs_planar(&mut vec);
-            match vec.len() {
-                1 => frames.extend(vec[0].iter().map(|&it| Frame(it, it))),
-                _ => frames.extend(
-                    vec[0]
-                        .iter()
-                        .zip(vec[1].iter())
+        fn push_planar(frames: &mut Vec<Frame>, left: &[f32], right: Option<&[f32]>) {
+            frames.reserve(left.len());
+            match right {
+                Some(right) => frames.extend(
+                    left.iter()
+                        .zip(right.iter())
                         .map(|(&left, &right)| Frame(left, right)),
                 ),
+                None => frames.extend(left.iter().map(|&it| Frame(it, it))),
+            }
+        }
+
+        fn load_frames_from_buffer(
+            frames: &mut Vec<Frame>,
+            buffer: GenericAudioBufferRef,
+            planar: &mut Vec<Vec<f32>>,
+        ) {
+            if let GenericAudioBufferRef::F32(buf) = buffer {
+                match buf.num_planes() {
+                    0 => {}
+                    1 => {
+                        if let Some(ch) = buf.plane(0) {
+                            push_planar(frames, ch, None);
+                        }
+                    }
+                    _ => {
+                        if let Some((left, right)) = buf.plane_pair(0, 1) {
+                            push_planar(frames, left, Some(right));
+                        }
+                    }
+                }
+                return;
+            }
+
+            buffer.copy_to_vecs_planar(planar);
+            match planar.as_slice() {
+                [] => {}
+                [ch] => push_planar(frames, ch, None),
+                [left, right, ..] => push_planar(frames, left, Some(right)),
             }
         }
 
@@ -62,6 +92,7 @@ impl AudioClip {
             .ok_or_else(|| anyhow!("unknown sample rate"))?;
         let mut decoder = codecs.make_audio_decoder(codec_params, &Default::default())?;
         let mut frames = Vec::new();
+        let mut planar = Vec::new();
         loop {
             match format_reader.next_packet() {
                 Ok(Some(packet)) => {
@@ -78,7 +109,7 @@ impl AudioClip {
                         }
                         Err(err) => return Err(err.into()),
                     };
-                    load_frames_from_buffer(&mut frames, buffer);
+                    load_frames_from_buffer(&mut frames, buffer, &mut planar);
                 }
                 Ok(None) => break,
                 Err(symphonia::core::errors::Error::IoError(error))
