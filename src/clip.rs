@@ -47,22 +47,27 @@ impl AudioClip {
             Default::default(),
             Default::default(),
         )?;
-        let codec_params = format_reader
+        let track = format_reader
             .default_track(symphonia::core::formats::TrackType::Audio)
-            .ok_or(anyhow!("default track not found"))?
+            .ok_or_else(|| anyhow!("default track not found"))?;
+        let track_id = track.id;
+        let codec_params = track
             .codec_params
             .as_ref()
-            .ok_or(anyhow!("default track has no codec params"))?
+            .ok_or_else(|| anyhow!("default track has no codec params"))?
             .audio()
-            .unwrap();
+            .ok_or_else(|| anyhow!("default track is not audio"))?;
         let sample_rate = codec_params
             .sample_rate
-            .ok_or(anyhow!("unknown sample rate"))?;
+            .ok_or_else(|| anyhow!("unknown sample rate"))?;
         let mut decoder = codecs.make_audio_decoder(codec_params, &Default::default())?;
         let mut frames = Vec::new();
         loop {
             match format_reader.next_packet() {
                 Ok(Some(packet)) => {
+                    if packet.track_id != track_id {
+                        continue;
+                    }
                     let buffer = match decoder.decode(&packet) {
                         Ok(buffer) => buffer,
                         Err(symphonia::core::errors::Error::DecodeError(s))
@@ -76,7 +81,11 @@ impl AudioClip {
                     load_frames_from_buffer(&mut frames, buffer);
                 }
                 Ok(None) => break,
-                // Err(symphonia::core::errors::Error::ResetRequired) => unimplemented!(),
+                Err(symphonia::core::errors::Error::IoError(error))
+                    if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+                {
+                    break;
+                }
                 Err(error) => bail!(error),
             }
         }
