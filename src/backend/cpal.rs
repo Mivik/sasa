@@ -83,8 +83,9 @@ fn write_output<T: Sample + FromSample<f32>>(
     }
 
     let ts = info.timestamp();
-    let delay = ts.playback.duration_since(ts.callback);
-    state.recorder.push(delay.as_secs_f32());
+    if let Some(delay) = ts.playback.checked_duration_since(ts.callback) {
+        state.recorder.push(delay.as_secs_f32());
+    }
 }
 
 fn write_output_f32(
@@ -101,14 +102,18 @@ fn write_output_f32(
     fill_samples(&mut state.mixer, data, channels, stereo_scratch);
 
     let ts = info.timestamp();
-    let delay = ts.playback.duration_since(ts.callback);
-    state.recorder.push(delay.as_secs_f32());
+    if let Some(delay) = ts.playback.checked_duration_since(ts.callback) {
+        state.recorder.push(delay.as_secs_f32());
+    }
 }
 
 fn make_error_callback(broken: Arc<AtomicBool>) -> impl FnMut(cpal::Error) + Send + 'static {
     move |err| {
         eprintln!("audio error: {err:?}");
-        if matches!(err.kind(), cpal::ErrorKind::DeviceNotAvailable) {
+        if matches!(
+            err.kind(),
+            cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+        ) {
             broken.store(true, Ordering::Relaxed);
         }
     }
